@@ -46,91 +46,47 @@ export async function decodeImageFile(file: File | Blob): Promise<{
 }> {
   const previewUrl = URL.createObjectURL(file);
 
-  const img = await new Promise<HTMLImageElement>((resolve, reject) => {
-    const el = new Image();
-    el.onload = () => resolve(el);
-    el.onerror = () => reject(new Error('Unable to load image file.'));
-    el.src = previewUrl;
-  });
+  try {
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error('Unable to load image file.'));
+      el.src = previewUrl;
+    });
 
-  const naturalWidth = img.naturalWidth || img.width;
-  const naturalHeight = img.naturalHeight || img.height;
+    const naturalWidth = img.naturalWidth || img.width;
+    const naturalHeight = img.naturalHeight || img.height;
 
-  if (!naturalWidth || !naturalHeight) {
-    throw new Error('Image has zero dimensions.');
-  }
-
-  const canvas = document.createElement('canvas');
-  const ctx = canvas.getContext('2d', { willReadFrequently: true });
-  if (!ctx) {
-    throw new Error('Canvas 2D context unavailable.');
-  }
-
-  // Pass 1: Normalize very large images to ~1200px max dimension for fast, accurate detection
-  const maxDim = Math.max(naturalWidth, naturalHeight);
-  const scaleDown = maxDim > 1200 ? 1200 / maxDim : 1;
-  const w1 = Math.max(1, Math.round(naturalWidth * scaleDown));
-  const h1 = Math.max(1, Math.round(naturalHeight * scaleDown));
-
-  canvas.width = w1;
-  canvas.height = h1;
-  ctx.fillStyle = '#FFFFFF';
-  ctx.fillRect(0, 0, w1, h1);
-  ctx.drawImage(img, 0, 0, w1, h1);
-
-  const imgData1 = ctx.getImageData(0, 0, w1, h1);
-  const pass1 = decodeImageData(imgData1);
-  if (pass1) {
-    return {
-      result: {
-        ...pass1,
-        location: scaleLocation(pass1.location, 1 / scaleDown),
-        imageWidth: naturalWidth,
-        imageHeight: naturalHeight,
-      },
-      previewUrl,
-      naturalWidth,
-      naturalHeight,
-    };
-  }
-
-  // Pass 2: Full native resolution if image was downscaled
-  if (scaleDown < 1 && maxDim <= 2800) {
-    canvas.width = naturalWidth;
-    canvas.height = naturalHeight;
-    ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, naturalWidth, naturalHeight);
-    ctx.drawImage(img, 0, 0, naturalWidth, naturalHeight);
-    const imgData2 = ctx.getImageData(0, 0, naturalWidth, naturalHeight);
-    const pass2 = decodeImageData(imgData2);
-    if (pass2) {
-      return {
-        result: pass2,
-        previewUrl,
-        naturalWidth,
-        naturalHeight,
-      };
+    if (!naturalWidth || !naturalHeight) {
+      throw new Error('Image has zero dimensions.');
     }
-  }
 
-  // Pass 3: Upscale small QR images (e.g. tiny icons < 300px)
-  if (maxDim < 400) {
-    const upFactor = 2;
-    const w3 = naturalWidth * upFactor;
-    const h3 = naturalHeight * upFactor;
-    canvas.width = w3;
-    canvas.height = h3;
-    ctx.imageSmoothingEnabled = false;
+    const canvas = document.createElement('canvas');
+    const ctx = canvas.getContext('2d', { willReadFrequently: true });
+    if (!ctx) {
+      throw new Error('Canvas 2D context unavailable.');
+    }
+
+    // Pass 1: Normalize very large images to ~1200px max dimension for fast, accurate detection
+    const maxDim = Math.max(naturalWidth, naturalHeight);
+    const scaleDown = maxDim > 1200 ? 1200 / maxDim : 1;
+    const w1 = Math.max(1, Math.round(naturalWidth * scaleDown));
+    const h1 = Math.max(1, Math.round(naturalHeight * scaleDown));
+
+    canvas.width = w1;
+    canvas.height = h1;
+    ctx.imageSmoothingEnabled = true;
     ctx.fillStyle = '#FFFFFF';
-    ctx.fillRect(0, 0, w3, h3);
-    ctx.drawImage(img, 0, 0, w3, h3);
-    const imgData3 = ctx.getImageData(0, 0, w3, h3);
-    const pass3 = decodeImageData(imgData3);
-    if (pass3) {
+    ctx.fillRect(0, 0, w1, h1);
+    ctx.drawImage(img, 0, 0, w1, h1);
+
+    const imgData1 = ctx.getImageData(0, 0, w1, h1);
+    const pass1 = decodeImageData(imgData1);
+    if (pass1) {
       return {
         result: {
-          ...pass3,
-          location: scaleLocation(pass3.location, 1 / upFactor),
+          ...pass1,
+          location: scaleLocation(pass1.location, 1 / scaleDown),
           imageWidth: naturalWidth,
           imageHeight: naturalHeight,
         },
@@ -139,14 +95,65 @@ export async function decodeImageFile(file: File | Blob): Promise<{
         naturalHeight,
       };
     }
-  }
 
-  return {
-    result: null,
-    previewUrl,
-    naturalWidth,
-    naturalHeight,
-  };
+    // Pass 2: Full native resolution if image was downscaled
+    if (scaleDown < 1 && maxDim <= 2800) {
+      canvas.width = naturalWidth;
+      canvas.height = naturalHeight;
+      ctx.imageSmoothingEnabled = true;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, naturalWidth, naturalHeight);
+      ctx.drawImage(img, 0, 0, naturalWidth, naturalHeight);
+      const imgData2 = ctx.getImageData(0, 0, naturalWidth, naturalHeight);
+      const pass2 = decodeImageData(imgData2);
+      if (pass2) {
+        return {
+          result: pass2,
+          previewUrl,
+          naturalWidth,
+          naturalHeight,
+        };
+      }
+    }
+
+    // Pass 3: Upscale small QR images (e.g. tiny icons < 300px)
+    if (maxDim < 400) {
+      const upFactor = 2;
+      const w3 = naturalWidth * upFactor;
+      const h3 = naturalHeight * upFactor;
+      canvas.width = w3;
+      canvas.height = h3;
+      ctx.imageSmoothingEnabled = false;
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(0, 0, w3, h3);
+      ctx.drawImage(img, 0, 0, w3, h3);
+      const imgData3 = ctx.getImageData(0, 0, w3, h3);
+      const pass3 = decodeImageData(imgData3);
+      if (pass3) {
+        return {
+          result: {
+            ...pass3,
+            location: scaleLocation(pass3.location, 1 / upFactor),
+            imageWidth: naturalWidth,
+            imageHeight: naturalHeight,
+          },
+          previewUrl,
+          naturalWidth,
+          naturalHeight,
+        };
+      }
+    }
+
+    return {
+      result: null,
+      previewUrl,
+      naturalWidth,
+      naturalHeight,
+    };
+  } catch (err) {
+    URL.revokeObjectURL(previewUrl);
+    throw err;
+  }
 }
 
 export async function renderQrPayloadToBlob(payload: string): Promise<Blob> {

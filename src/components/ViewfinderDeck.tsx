@@ -1,20 +1,23 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'motion/react';
 import {
+  ArrowRight,
   Camera,
   CameraOff,
   ClipboardPaste,
   Flashlight,
   FlipHorizontal,
   ImagePlus,
+  Minus,
   Pause,
   Play,
+  Plus,
+  QrCode,
   RefreshCw,
   Upload,
   Volume2,
   VolumeX,
   X,
-  ZoomIn,
 } from 'lucide-react';
 import { QRLocation, ScanSource } from '../types/qr';
 import { decodeImageData, decodeImageFile, renderQrPayloadToBlob } from '../utils/qrDecoder';
@@ -39,6 +42,8 @@ interface ViewfinderDeckProps {
   uploadedImage: UploadedImageState | null;
   onUploadedImageChange: (state: UploadedImageState | null) => void;
   onTriggerFilePicker: () => void;
+  hasActiveResult?: boolean;
+  onJumpToResult?: () => void;
 }
 
 type CameraStatus = 'idle' | 'starting' | 'active' | 'paused' | 'error';
@@ -82,6 +87,8 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
   uploadedImage,
   onUploadedImageChange,
   onTriggerFilePicker,
+  hasActiveResult = false,
+  onJumpToResult,
 }) => {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const overlayCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -90,6 +97,10 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
   const rafRef = useRef<number | null>(null);
   const lastScanRef = useRef<{ raw: string; time: number }>({ raw: '', time: 0 });
   const lastFrameTimeRef = useRef<number>(0);
+  const cameraAttemptIdRef = useRef<number>(0);
+  const mountedRef = useRef<boolean>(true);
+  const modeRef = useRef<InputMode>(mode);
+  modeRef.current = mode;
 
   const [cameraStatus, setCameraStatus] = useState<CameraStatus>('idle');
   const [cameraError, setCameraError] = useState<string | null>(null);
@@ -100,11 +111,14 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
   const [mirrored, setMirrored] = useState(false);
   const [zoomRange, setZoomRange] = useState<{ min: number; max: number; step: number } | null>(null);
   const [zoomValue, setZoomValue] = useState<number>(1);
+  const [digitalZoom, setDigitalZoom] = useState<number>(1);
   const [isDragging, setIsDragging] = useState(false);
   const [isDecodingImage, setIsDecodingImage] = useState(false);
   const [liveDetectionLock, setLiveDetectionLock] = useState<boolean>(false);
+  const [capturePulseKey, setCapturePulseKey] = useState<number>(0);
 
   const stopCamera = useCallback(() => {
+    cameraAttemptIdRef.current += 1;
     if (rafRef.current !== null) {
       cancelAnimationFrame(rafRef.current);
       rafRef.current = null;
@@ -124,6 +138,7 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
     setTorchSupported(false);
     setZoomRange(null);
     setZoomValue(1);
+    setDigitalZoom(1);
     setLiveDetectionLock(false);
   }, []);
 
@@ -131,11 +146,15 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
     if (!navigator.mediaDevices?.enumerateDevices) return;
     try {
       const all = await navigator.mediaDevices.enumerateDevices();
+      if (!mountedRef.current) return;
       const videoInputs = all.filter((d) => d.kind === 'videoinput');
       setDevices(videoInputs);
-      if (!selectedDeviceId && videoInputs.length > 0) {
+      const stillPresent = selectedDeviceId && videoInputs.some((d) => d.deviceId === selectedDeviceId);
+      if (!stillPresent && videoInputs.length > 0) {
         const backCam = videoInputs.find((d) => /back|rear|environment/i.test(d.label));
         setSelectedDeviceId(backCam?.deviceId || videoInputs[0].deviceId);
+      } else if (videoInputs.length === 0) {
+        setSelectedDeviceId('');
       }
     } catch {
       // Ignore enumeration errors
@@ -153,20 +172,42 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
       }
 
       stopCamera();
+      const attemptId = ++cameraAttemptIdRef.current;
       setCameraStatus('starting');
       setCameraError(null);
 
       try {
         const targetId = deviceIdOverride ?? selectedDeviceId;
-        const constraints: MediaStreamConstraints = {
+        const defaultConstraints: MediaStreamConstraints = {
           audio: false,
-          video: targetId
-            ? { deviceId: { exact: targetId }, width: { ideal: 1280 }, height: { ideal: 720 } }
-            : { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+          video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
         };
+        const constraints: MediaStreamConstraints = targetId
+          ? {
+              audio: false,
+              video: { deviceId: { exact: targetId }, width: { ideal: 1280 }, height: { ideal: 720 } },
+            }
+          : defaultConstraints;
 
-        const stream = await navigator.mediaDevices.getUserMedia(constraints);
-        streamRef.current = stream;
+        let stream: MediaStream;
+        try {
+          stream = await navigator.mediaDevices.getUserMedia(constraints);
+        } catch (firstErr) {
+          if (
+            targetId &&
+            firstErr instanceof DOMException &&
+            (firstErr.name === 'OverconstrainedError' || firstErr.name === 'NotFoundError')
+          ) {
+            stream = await navigator.mediaDevices.getUserMedia(defaultConstraints);
+          } else {
+            throw firstErr;
+          }
+        }
+
+        if (!mountedRef.current || cameraAttemptIdRef.current !== attemptId || modeRef.current !== 'camera') {
+          stream.getTracks().forEach((t) => t.stop());
+          return;
+        }
 
         const videoEl = videoRef.current;
         if (!videoEl) {
@@ -174,8 +215,14 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
           return;
         }
 
+        streamRef.current = stream;
         videoEl.srcObject = stream;
         await videoEl.play();
+
+        if (!mountedRef.current || cameraAttemptIdRef.current !== attemptId || modeRef.current !== 'camera') {
+          stopCamera();
+          return;
+        }
 
         const track = stream.getVideoTracks()[0];
         if (track) {
@@ -196,8 +243,14 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
         }
 
         await refreshDevices();
+        if (!mountedRef.current || cameraAttemptIdRef.current !== attemptId || modeRef.current !== 'camera') {
+          return;
+        }
         setCameraStatus('active');
       } catch (err) {
+        if (!mountedRef.current || cameraAttemptIdRef.current !== attemptId) {
+          return;
+        }
         stopCamera();
         setCameraStatus('error');
         if (err instanceof DOMException) {
@@ -228,7 +281,9 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
   }, [mode, stopCamera]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
+      mountedRef.current = false;
       stopCamera();
     };
   }, [stopCamera]);
@@ -268,9 +323,9 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
       ];
 
       ctx.save();
-      ctx.fillStyle = 'rgba(59, 130, 246, 0.16)';
-      ctx.strokeStyle = '#60A5FA';
-      ctx.lineWidth = Math.max(3, Math.round(width / 220));
+      ctx.fillStyle = 'rgba(253, 182, 35, 0.16)';
+      ctx.strokeStyle = '#FDB623';
+      ctx.lineWidth = Math.max(3, Math.round(width / 210));
       ctx.lineJoin = 'round';
 
       ctx.beginPath();
@@ -342,6 +397,7 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
                 lastScanRef.current.raw === decoded.data && now - lastScanRef.current.time < 2400;
               if (!isDuplicate) {
                 lastScanRef.current = { raw: decoded.data, time: now };
+                setCapturePulseKey((k) => k + 1);
                 onDecoded(decoded.data, 'camera');
               }
             } else {
@@ -378,16 +434,21 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
     }
   };
 
-  const handleZoomChange = async (nextZoom: number) => {
-    setZoomValue(nextZoom);
-    const track = streamRef.current?.getVideoTracks()[0];
-    if (!track) return;
-    try {
-      await track.applyConstraints({
-        advanced: [{ zoom: nextZoom } as MediaTrackConstraintSet],
-      });
-    } catch {
-      // Zoom constraint rejected by hardware
+  const handleZoomSlider = async (nextVal: number) => {
+    if (zoomRange) {
+      setZoomValue(nextVal);
+      const track = streamRef.current?.getVideoTracks()[0];
+      if (track) {
+        try {
+          await track.applyConstraints({
+            advanced: [{ zoom: nextVal } as MediaTrackConstraintSet],
+          });
+        } catch {
+          // Hardware zoom rejected
+        }
+      }
+    } else {
+      setDigitalZoom(nextVal);
     }
   };
 
@@ -407,6 +468,7 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
       try {
         const { result, previewUrl, naturalWidth, naturalHeight } = await decodeImageFile(blob);
         if (result) {
+          setCapturePulseKey((k) => k + 1);
           onUploadedImageChange({
             previewUrl,
             naturalWidth,
@@ -446,21 +508,56 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
     e.preventDefault();
     setIsDragging(false);
     const file = e.dataTransfer.files?.[0];
-    if (file && file.type.startsWith('image/')) {
-      if (mode !== 'image') onModeChange('image');
+    if (!file) return;
+    const looksLikeImage =
+      file.type.startsWith('image/') || /\.(png|jpe?g|webp|gif|bmp|svg|avif)$/i.test(file.name);
+    if (mode !== 'image') onModeChange('image');
+    if (looksLikeImage) {
       await handleImageBlob(file, 'image');
+    } else {
+      onUploadedImageChange({
+        previewUrl: '',
+        naturalWidth: 0,
+        naturalHeight: 0,
+        location: null,
+        decodedRaw: null,
+        errorMessage: 'Unsupported file type. Drop a PNG, JPG, WebP, or SVG image.',
+      });
     }
   };
 
   const handleSampleClick = async (raw: string) => {
     onModeChange('image');
-    const blob = await renderQrPayloadToBlob(raw);
-    await handleImageBlob(blob, 'sample');
+    setIsDecodingImage(true);
+    try {
+      const blob = await renderQrPayloadToBlob(raw);
+      await handleImageBlob(blob, 'sample');
+    } catch (err) {
+      onUploadedImageChange({
+        previewUrl: '',
+        naturalWidth: 0,
+        naturalHeight: 0,
+        location: null,
+        decodedRaw: null,
+        errorMessage: err instanceof Error ? err.message : 'Unable to generate sample QR image.',
+      });
+      setIsDecodingImage(false);
+    }
   };
+
+  const activeZoomMin = zoomRange ? zoomRange.min : 1;
+  const activeZoomMax = zoomRange ? zoomRange.max : 2.5;
+  const activeZoomStep = zoomRange ? zoomRange.step : 0.1;
+  const currentZoom = zoomRange ? zoomValue : digitalZoom;
+  const isStreamVisible = cameraStatus === 'active' || cameraStatus === 'paused';
+  const videoTransform =
+    mirrored || (!zoomRange && digitalZoom > 1)
+      ? `${mirrored ? 'scaleX(-1) ' : ''}${!zoomRange && digitalZoom > 1 ? `scale(${digitalZoom})` : ''}`.trim()
+      : undefined;
 
   return (
     <section
-      className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl flex flex-col overflow-hidden transition-colors"
+      className="bg-white dark:bg-[#1E1F24] border border-stone-200 dark:border-zinc-800 rounded-2xl flex flex-col overflow-hidden transition-colors shadow-xs"
       onDragOver={(e) => {
         e.preventDefault();
         setIsDragging(true);
@@ -473,28 +570,28 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
       onDrop={handleDrop}
     >
       {/* Top control strip */}
-      <div className="px-4 sm:px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+      <div className="px-3.5 sm:px-5 py-3 border-b border-stone-200 dark:border-zinc-800 flex flex-wrap items-center justify-between gap-2.5">
         <div
           role="tablist"
           aria-label="Scanner input mode"
-          className="inline-flex items-center p-1 bg-slate-100 dark:bg-slate-800/80 rounded-lg"
+          className="inline-flex items-center p-1 bg-stone-100 dark:bg-[#141518] rounded-xl"
         >
           <button
             type="button"
             role="tab"
             aria-selected={mode === 'camera'}
             onClick={() => onModeChange('camera')}
-            className={`relative min-h-[36px] px-3.5 py-1.5 text-sm font-medium rounded-md transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+            className={`relative min-h-[44px] sm:min-h-[36px] px-3.5 py-1.5 text-sm font-medium rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
               mode === 'camera'
-                ? 'text-slate-900 dark:text-white'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                ? 'text-zinc-950'
+                : 'text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-zinc-200'
             }`}
           >
             {mode === 'camera' && (
               <motion.span
                 layoutId="input-mode-pill"
-                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-                className="absolute inset-0 bg-white dark:bg-slate-700 rounded-md shadow-xs"
+                transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+                className="absolute inset-0 bg-[#FDB623] rounded-lg shadow-xs"
               />
             )}
             <Camera className="w-4 h-4 relative z-10" />
@@ -505,17 +602,17 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
             role="tab"
             aria-selected={mode === 'image'}
             onClick={() => onModeChange('image')}
-            className={`relative min-h-[36px] px-3.5 py-1.5 text-sm font-medium rounded-md transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
+            className={`relative min-h-[44px] sm:min-h-[36px] px-3.5 py-1.5 text-sm font-medium rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 ${
               mode === 'image'
-                ? 'text-slate-900 dark:text-white'
-                : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                ? 'text-zinc-950'
+                : 'text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-zinc-200'
             }`}
           >
             {mode === 'image' && (
               <motion.span
                 layoutId="input-mode-pill"
-                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-                className="absolute inset-0 bg-white dark:bg-slate-700 rounded-md shadow-xs"
+                transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+                className="absolute inset-0 bg-[#FDB623] rounded-lg shadow-xs"
               />
             )}
             <ImagePlus className="w-4 h-4 relative z-10" />
@@ -535,7 +632,7 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
                   void startCamera(nextId);
                 }
               }}
-              className="min-h-[36px] max-w-[180px] truncate px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-600"
+              className="min-h-[44px] sm:min-h-[36px] max-w-[150px] sm:max-w-[180px] truncate px-3 py-1.5 text-base sm:text-xs font-medium text-stone-700 dark:text-zinc-200 bg-stone-50 dark:bg-[#272930] border border-stone-200 dark:border-zinc-700 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-[#FDB623]"
             >
               {devices.map((device, idx) => (
                 <option key={device.deviceId} value={device.deviceId}>
@@ -546,15 +643,15 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
           )}
 
           <motion.button
-            whileTap={{ scale: 0.96 }}
+            whileTap={{ scale: 0.94 }}
             type="button"
             onClick={onToggleSound}
             aria-label={soundEnabled ? 'Mute scan chime' : 'Enable scan chime'}
             title={soundEnabled ? 'Sound chime on' : 'Sound chime muted'}
-            className="min-h-[36px] min-w-[36px] px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors inline-flex items-center justify-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0"
+            className="min-h-[44px] min-w-[44px] sm:min-h-[36px] sm:min-w-[36px] px-2.5 py-1.5 rounded-lg border border-stone-200 dark:border-zinc-700 text-stone-600 dark:text-zinc-300 hover:text-stone-900 dark:hover:text-white hover:bg-stone-50 dark:hover:bg-[#272930] transition-colors inline-flex items-center justify-center gap-1.5 text-xs font-medium whitespace-nowrap shrink-0"
           >
             {soundEnabled ? (
-              <Volume2 className="w-4 h-4 text-blue-700 dark:text-blue-400" />
+              <Volume2 className="w-4 h-4 text-amber-600 dark:text-[#FDB623]" />
             ) : (
               <VolumeX className="w-4 h-4" />
             )}
@@ -564,109 +661,217 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
       </div>
 
       {/* Optical Viewfinder Chamber */}
-      <div className="p-4 sm:p-5 flex-1 flex flex-col gap-4">
+      <div className="p-3.5 sm:p-5 flex-1 flex flex-col gap-3.5 sm:gap-4">
         <AnimatePresence mode="wait">
           {mode === 'camera' ? (
             <motion.div
               key="camera-panel"
-              initial={{ opacity: 0, y: 6 }}
+              initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-              className="relative w-full min-h-[340px] sm:min-h-[400px] bg-[#0B0F17] rounded-lg overflow-hidden flex items-center justify-center border border-slate-800"
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+              className="relative w-full h-[400px] sm:h-[440px] bg-[#141518] rounded-xl overflow-hidden flex items-center justify-center border border-zinc-800"
             >
               <video
                 ref={videoRef}
                 playsInline
                 muted
-                className={`w-full h-full max-h-[440px] object-cover transition-transform duration-200 ${
-                  mirrored ? '-scale-x-100' : ''
-                } ${cameraStatus === 'active' || cameraStatus === 'paused' ? 'block' : 'hidden'}`}
+                style={videoTransform ? { transform: videoTransform } : undefined}
+                className={`absolute inset-0 w-full h-full object-cover transition-transform duration-200 ${
+                  isStreamVisible ? 'opacity-100' : 'opacity-0 pointer-events-none'
+                }`}
               />
               <canvas
                 ref={overlayCanvasRef}
-                className={`absolute inset-0 w-full h-full object-cover pointer-events-none ${
-                  mirrored ? '-scale-x-100' : ''
-                } ${cameraStatus === 'active' || cameraStatus === 'paused' ? 'block' : 'hidden'}`}
+                style={videoTransform ? { transform: videoTransform } : undefined}
+                className={`absolute inset-0 w-full h-full object-cover pointer-events-none transition-transform duration-200 ${
+                  isStreamVisible ? 'opacity-100' : 'opacity-0'
+                }`}
               />
 
-              {/* Animated Precision Corner Reticle + Scan Beam */}
+              {/* Top Floating Instrument Bar inside Camera Frame */}
               {(cameraStatus === 'active' || cameraStatus === 'paused') && (
-                <div className="pointer-events-none absolute inset-0 flex items-center justify-center p-10">
+                <motion.div
+                  initial={{ opacity: 0, y: -10 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.2 }}
+                  className="absolute top-3 left-1/2 -translate-x-1/2 z-10 inline-flex items-center gap-1.5 bg-[#23252B]/90 backdrop-blur-md border border-white/10 rounded-xl px-2.5 py-1.5 shadow-lg"
+                >
+                  <motion.button
+                    whileTap={{ scale: 0.92 }}
+                    type="button"
+                    onClick={() => {
+                      onModeChange('image');
+                      onTriggerFilePicker();
+                    }}
+                    title="Upload QR image"
+                    aria-label="Upload QR image"
+                    className="min-h-[36px] min-w-[36px] rounded-lg text-zinc-200 hover:text-white hover:bg-white/10 inline-flex items-center justify-center transition-colors"
+                  >
+                    <ImagePlus className="w-4 h-4" />
+                  </motion.button>
+
+                  {torchSupported && (
+                    <motion.button
+                      whileTap={{ scale: 0.92 }}
+                      type="button"
+                      onClick={() => void toggleTorch()}
+                      title={torchOn ? 'Turn light off' : 'Turn light on'}
+                      aria-label={torchOn ? 'Turn light off' : 'Turn light on'}
+                      className={`min-h-[36px] min-w-[36px] rounded-lg inline-flex items-center justify-center transition-colors ${
+                        torchOn
+                          ? 'bg-[#FDB623] text-zinc-950'
+                          : 'text-zinc-200 hover:text-white hover:bg-white/10'
+                      }`}
+                    >
+                      <Flashlight className="w-4 h-4" />
+                    </motion.button>
+                  )}
+
+                  <motion.button
+                    whileTap={{ scale: 0.92 }}
+                    type="button"
+                    onClick={() => setMirrored((prev) => !prev)}
+                    title="Mirror camera"
+                    aria-label="Mirror camera"
+                    className={`min-h-[36px] min-w-[36px] rounded-lg inline-flex items-center justify-center transition-colors ${
+                      mirrored
+                        ? 'bg-[#FDB623] text-zinc-950'
+                        : 'text-zinc-200 hover:text-white hover:bg-white/10'
+                    }`}
+                  >
+                    <FlipHorizontal className="w-4 h-4" />
+                  </motion.button>
+                </motion.div>
+              )}
+
+              {/* Animated Thick Amber L-Corner Reticle + Laser Sweep */}
+              {(cameraStatus === 'active' || cameraStatus === 'paused') && (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center px-8 pt-4 pb-14 sm:p-10">
                   <motion.div
                     animate={{
-                      scale: liveDetectionLock ? 0.96 : 1,
+                      scale: liveDetectionLock ? [1, 0.94, 0.96] : [1, 1.015, 1],
                     }}
-                    transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-                    className="relative w-52 h-52 sm:w-60 sm:h-60 overflow-hidden"
+                    transition={
+                      liveDetectionLock
+                        ? { duration: 0.22, ease: [0.16, 1, 0.3, 1] }
+                        : { duration: 3, repeat: Infinity, ease: 'easeInOut' }
+                    }
+                    className="relative w-44 h-44 sm:w-56 sm:h-56 overflow-hidden"
                   >
                     <span
-                      className={`absolute top-0 left-0 w-7 h-7 border-t-2 border-l-2 rounded-tl-sm transition-colors duration-150 ${
-                        liveDetectionLock ? 'border-blue-400' : 'border-white/85'
+                      className={`absolute top-0 left-0 w-9 h-9 border-t-[4px] border-l-[4px] rounded-tl-xl transition-colors duration-150 ${
+                        liveDetectionLock ? 'border-emerald-400' : 'border-[#FDB623]'
                       }`}
                     />
                     <span
-                      className={`absolute top-0 right-0 w-7 h-7 border-t-2 border-r-2 rounded-tr-sm transition-colors duration-150 ${
-                        liveDetectionLock ? 'border-blue-400' : 'border-white/85'
+                      className={`absolute top-0 right-0 w-9 h-9 border-t-[4px] border-r-[4px] rounded-tr-xl transition-colors duration-150 ${
+                        liveDetectionLock ? 'border-emerald-400' : 'border-[#FDB623]'
                       }`}
                     />
                     <span
-                      className={`absolute bottom-0 left-0 w-7 h-7 border-b-2 border-l-2 rounded-bl-sm transition-colors duration-150 ${
-                        liveDetectionLock ? 'border-blue-400' : 'border-white/85'
+                      className={`absolute bottom-0 left-0 w-9 h-9 border-b-[4px] border-l-[4px] rounded-bl-xl transition-colors duration-150 ${
+                        liveDetectionLock ? 'border-emerald-400' : 'border-[#FDB623]'
                       }`}
                     />
                     <span
-                      className={`absolute bottom-0 right-0 w-7 h-7 border-b-2 border-r-2 rounded-br-sm transition-colors duration-150 ${
-                        liveDetectionLock ? 'border-blue-400' : 'border-white/85'
+                      className={`absolute bottom-0 right-0 w-9 h-9 border-b-[4px] border-r-[4px] rounded-br-xl transition-colors duration-150 ${
+                        liveDetectionLock ? 'border-emerald-400' : 'border-[#FDB623]'
                       }`}
                     />
 
-                    {/* Sweeping optical scan beam */}
+                    {/* Sweeping Amber Optical Laser Beam */}
                     {cameraStatus === 'active' && !liveDetectionLock && (
                       <motion.div
-                        initial={{ y: 12, opacity: 0.2 }}
-                        animate={{ y: [12, 204, 12], opacity: [0.25, 0.85, 0.25] }}
-                        transition={{ duration: 2.4, repeat: Infinity, ease: 'easeInOut' }}
-                        className="absolute inset-x-3 h-0.5 bg-gradient-to-r from-transparent via-blue-400 to-transparent shadow-[0_0_12px_rgba(96,165,250,0.85)]"
+                        initial={{ top: '8%', opacity: 0.35 }}
+                        animate={{ top: ['8%', '90%', '8%'], opacity: [0.35, 1, 0.35] }}
+                        transition={{ duration: 2.2, repeat: Infinity, ease: 'easeInOut' }}
+                        className="absolute inset-x-2 h-[3px] rounded-full bg-gradient-to-r from-transparent via-[#FDB623] to-transparent shadow-[0_0_16px_rgba(253,182,35,0.9)]"
                       />
                     )}
+
+                    {/* Capture Flash Ring */}
+                    <AnimatePresence>
+                      {capturePulseKey > 0 && liveDetectionLock && (
+                        <motion.div
+                          key={capturePulseKey}
+                          initial={{ opacity: 0.85, scale: 0.85 }}
+                          animate={{ opacity: 0, scale: 1.15 }}
+                          exit={{ opacity: 0 }}
+                          transition={{ duration: 0.45, ease: 'easeOut' }}
+                          className="absolute inset-3 rounded-lg border-2 border-[#FDB623]"
+                        />
+                      )}
+                    </AnimatePresence>
                   </motion.div>
                 </div>
               )}
 
-              {/* Idle / Permission / Error States */}
+              {/* Idle State — Inspired by Reference Screen 1 */}
               {cameraStatus === 'idle' && (
-                <div className="text-center px-6 py-10 max-w-md">
+                <div className="text-center px-6 py-8 max-w-sm flex flex-col items-center">
+                  {/* Animated Amber QR Reticle Emblem */}
                   <motion.div
-                    initial={{ scale: 0.94, opacity: 0 }}
-                    animate={{ scale: 1, opacity: 1 }}
-                    transition={{ duration: 0.2 }}
-                    className="w-12 h-12 rounded-xl bg-slate-800/90 border border-slate-700 text-slate-200 flex items-center justify-center mx-auto mb-4"
+                    initial={{ opacity: 0, scale: 0.9 }}
+                    animate={{ opacity: 1, scale: 1 }}
+                    transition={{ type: 'spring', stiffness: 320, damping: 24 }}
+                    className="relative w-32 h-32 flex items-center justify-center mb-6"
                   >
-                    <Camera className="w-6 h-6" />
+                    <motion.span
+                      animate={{ opacity: [0.8, 1, 0.8] }}
+                      transition={{ duration: 2.5, repeat: Infinity, ease: 'easeInOut' }}
+                      className="absolute top-0 left-0 w-7 h-7 border-t-[4px] border-l-[4px] border-[#FDB623] rounded-tl-lg"
+                    />
+                    <motion.span
+                      animate={{ opacity: [0.8, 1, 0.8] }}
+                      transition={{ duration: 2.5, repeat: Infinity, ease: 'easeInOut' }}
+                      className="absolute top-0 right-0 w-7 h-7 border-t-[4px] border-r-[4px] border-[#FDB623] rounded-tr-lg"
+                    />
+                    <motion.span
+                      animate={{ opacity: [0.8, 1, 0.8] }}
+                      transition={{ duration: 2.5, repeat: Infinity, ease: 'easeInOut' }}
+                      className="absolute bottom-0 left-0 w-7 h-7 border-b-[4px] border-l-[4px] border-[#FDB623] rounded-bl-lg"
+                    />
+                    <motion.span
+                      animate={{ opacity: [0.8, 1, 0.8] }}
+                      transition={{ duration: 2.5, repeat: Infinity, ease: 'easeInOut' }}
+                      className="absolute bottom-0 right-0 w-7 h-7 border-b-[4px] border-r-[4px] border-[#FDB623] rounded-br-lg"
+                    />
+
+                    <QrCode className="w-20 h-20 text-zinc-100 stroke-[1.6]" />
+
+                    {/* Sweeping Amber Laser Across Emblem */}
+                    <motion.div
+                      animate={{ y: [-44, 44, -44], opacity: [0.4, 1, 0.4] }}
+                      transition={{ duration: 2.4, repeat: Infinity, ease: 'easeInOut' }}
+                      className="absolute inset-x-3 h-[2.5px] rounded-full bg-gradient-to-r from-transparent via-[#FDB623] to-transparent shadow-[0_0_12px_rgba(253,182,35,0.95)]"
+                    />
                   </motion.div>
+
                   <h2 className="text-lg font-semibold text-white mb-1.5">Camera Viewfinder Ready</h2>
-                  <p className="text-sm text-slate-300 leading-relaxed mb-6">
-                    Point your webcam or phone camera at any QR code. Decoding happens entirely on your device.
+                  <p className="text-sm text-zinc-400 leading-relaxed mb-6">
+                    Align any QR code inside the amber reticle for instant on-device decoding.
                   </p>
-                  <div className="flex flex-wrap items-center justify-center gap-3">
+
+                  <div className="flex flex-wrap items-center justify-center gap-3 w-full">
                     <motion.button
-                      whileTap={{ scale: 0.97 }}
+                      whileHover={{ scale: 1.02 }}
+                      whileTap={{ scale: 0.96 }}
                       type="button"
                       onClick={() => void startCamera()}
-                      className="min-h-[44px] px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+                      className="min-h-[46px] px-6 py-2.5 bg-[#FDB623] hover:bg-[#F59E0B] text-zinc-950 text-sm font-semibold rounded-xl transition-colors inline-flex items-center justify-center gap-2.5 whitespace-nowrap shrink-0 shadow-[0_6px_20px_rgba(253,182,35,0.28)]"
                     >
-                      <Camera className="w-4 h-4" />
                       <span>Start Camera</span>
+                      <ArrowRight className="w-4 h-4" />
                     </motion.button>
                     <motion.button
-                      whileTap={{ scale: 0.97 }}
+                      whileTap={{ scale: 0.96 }}
                       type="button"
                       onClick={() => {
                         onModeChange('image');
                         onTriggerFilePicker();
                       }}
-                      className="min-h-[44px] px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-slate-200 text-sm font-medium rounded-lg border border-slate-700 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+                      className="min-h-[46px] px-4 py-2.5 bg-[#25272D] hover:bg-[#2F323A] text-zinc-200 text-sm font-medium rounded-xl border border-zinc-700 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
                     >
                       <Upload className="w-4 h-4" />
                       <span>Upload Image</span>
@@ -677,24 +882,24 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
 
               {cameraStatus === 'starting' && (
                 <div className="text-center px-6 py-10">
-                  <RefreshCw className="w-7 h-7 text-blue-400 animate-spin mx-auto mb-3" />
-                  <p className="text-sm font-medium text-slate-200">Requesting camera access…</p>
+                  <RefreshCw className="w-7 h-7 text-[#FDB623] animate-spin mx-auto mb-3" />
+                  <p className="text-sm font-medium text-zinc-200">Initializing optical sensor…</p>
                 </div>
               )}
 
               {cameraStatus === 'error' && (
                 <div className="text-center px-6 py-10 max-w-md">
-                  <div className="w-12 h-12 rounded-xl bg-amber-950/70 border border-amber-800/70 text-amber-300 flex items-center justify-center mx-auto mb-4">
+                  <div className="w-12 h-12 rounded-xl bg-amber-950/60 border border-amber-700/60 text-[#FDB623] flex items-center justify-center mx-auto mb-4">
                     <CameraOff className="w-6 h-6" />
                   </div>
                   <h2 className="text-base font-semibold text-white mb-1.5">Camera Unavailable</h2>
-                  <p className="text-sm text-slate-300 leading-relaxed mb-6">{cameraError}</p>
+                  <p className="text-sm text-zinc-300 leading-relaxed mb-6">{cameraError}</p>
                   <div className="flex flex-wrap items-center justify-center gap-3">
                     <motion.button
                       whileTap={{ scale: 0.97 }}
                       type="button"
                       onClick={() => void startCamera()}
-                      className="min-h-[44px] px-4 py-2.5 bg-slate-800 hover:bg-slate-700 text-white text-sm font-medium rounded-lg border border-slate-700 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+                      className="min-h-[44px] px-4 py-2.5 bg-[#25272D] hover:bg-[#2F323A] text-white text-sm font-medium rounded-xl border border-zinc-700 transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
                     >
                       <RefreshCw className="w-4 h-4" />
                       <span>Retry Camera</span>
@@ -706,7 +911,7 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
                         onModeChange('image');
                         onTriggerFilePicker();
                       }}
-                      className="min-h-[44px] px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white text-sm font-medium rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+                      className="min-h-[44px] px-5 py-2.5 bg-[#FDB623] hover:bg-[#F59E0B] text-zinc-950 text-sm font-semibold rounded-xl transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
                     >
                       <Upload className="w-4 h-4" />
                       <span>Upload QR Image</span>
@@ -715,126 +920,129 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
                 </div>
               )}
 
-              {/* Active Camera Bottom Bar */}
+              {/* Active Camera Bottom Zoom + Controls Dock (inspired by Screen 2) */}
               {(cameraStatus === 'active' || cameraStatus === 'paused') && (
-                <div className="absolute bottom-3 left-3 right-3 flex flex-wrap items-center justify-between gap-2 bg-slate-950/85 backdrop-blur-md border border-white/10 rounded-lg px-3 py-2">
-                  <span className="text-xs font-medium text-slate-200 truncate">
-                    {cameraStatus === 'paused'
-                      ? 'Frame paused'
-                      : liveDetectionLock
-                      ? 'QR code locked'
-                      : 'Align QR code within frame'}
-                  </span>
-
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    {zoomRange && (
-                      <label className="hidden sm:inline-flex items-center gap-1.5 text-xs text-slate-300 bg-white/10 px-2.5 py-1 rounded-md">
-                        <ZoomIn className="w-3.5 h-3.5" />
-                        <input
-                          type="range"
-                          aria-label="Camera optical zoom"
-                          min={zoomRange.min}
-                          max={zoomRange.max}
-                          step={zoomRange.step}
-                          value={zoomValue}
-                          onChange={(e) => void handleZoomChange(Number(e.target.value))}
-                          className="w-16 accent-blue-400"
-                        />
-                      </label>
-                    )}
-
+                <motion.div
+                  initial={{ opacity: 0, y: 12 }}
+                  animate={{ opacity: 1, y: 0 }}
+                  transition={{ duration: 0.2 }}
+                  className="absolute bottom-3 left-3 right-3 flex flex-col gap-2 bg-[#1A1C21]/90 backdrop-blur-md border border-white/10 rounded-xl px-3.5 py-2.5"
+                >
+                  {/* Zoom Slider Row */}
+                  <div className="flex items-center gap-2.5">
                     <button
                       type="button"
-                      onClick={() => setMirrored((prev) => !prev)}
-                      title="Mirror camera preview"
-                      className={`min-h-[34px] px-2.5 py-1.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                        mirrored
-                          ? 'bg-blue-600 text-white'
-                          : 'bg-white/10 text-white hover:bg-white/20'
-                      }`}
+                      aria-label="Zoom out"
+                      onClick={() =>
+                        void handleZoomSlider(Math.max(activeZoomMin, Number((currentZoom - 0.2).toFixed(2))))
+                      }
+                      className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center text-zinc-300 hover:text-white"
                     >
-                      <FlipHorizontal className="w-3.5 h-3.5" />
-                      <span className="hidden sm:inline">Mirror</span>
+                      <Minus className="w-3.5 h-3.5" />
                     </button>
+                    <input
+                      type="range"
+                      aria-label="Camera zoom"
+                      min={activeZoomMin}
+                      max={activeZoomMax}
+                      step={activeZoomStep}
+                      value={currentZoom}
+                      onChange={(e) => void handleZoomSlider(Number(e.target.value))}
+                      className="flex-1 h-1.5 rounded-full accent-[#FDB623] cursor-pointer"
+                    />
+                    <button
+                      type="button"
+                      aria-label="Zoom in"
+                      onClick={() =>
+                        void handleZoomSlider(Math.min(activeZoomMax, Number((currentZoom + 0.2).toFixed(2))))
+                      }
+                      className="min-h-[32px] min-w-[32px] inline-flex items-center justify-center text-zinc-300 hover:text-white"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                    <span className="text-[11px] font-mono tabular-nums text-zinc-400 w-9 text-right">
+                      {currentZoom.toFixed(1)}×
+                    </span>
+                  </div>
 
-                    {torchSupported && (
+                  {/* Action Row */}
+                  <div className="flex items-center justify-between gap-2 pt-1 border-t border-white/10">
+                    <span className="text-xs font-medium text-zinc-300 truncate">
+                      {cameraStatus === 'paused'
+                        ? 'Frame paused'
+                        : liveDetectionLock
+                        ? 'QR locked'
+                        : 'Scanning frame…'}
+                    </span>
+                    <div className="flex items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        onClick={() => void toggleTorch()}
-                        className={`min-h-[34px] px-3 py-1.5 rounded-md text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 ${
-                          torchOn
-                            ? 'bg-amber-500 text-slate-950'
-                            : 'bg-white/10 text-white hover:bg-white/20'
-                        }`}
+                        onClick={togglePause}
+                        className="min-h-[36px] px-3 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
                       >
-                        <Flashlight className="w-3.5 h-3.5" />
-                        <span>{torchOn ? 'Light On' : 'Light'}</span>
+                        {cameraStatus === 'paused' ? (
+                          <>
+                            <Play className="w-3.5 h-3.5 text-[#FDB623]" />
+                            <span>Resume</span>
+                          </>
+                        ) : (
+                          <>
+                            <Pause className="w-3.5 h-3.5" />
+                            <span>Pause</span>
+                          </>
+                        )}
                       </button>
-                    )}
-
-                    <button
-                      type="button"
-                      onClick={togglePause}
-                      className="min-h-[34px] px-3 py-1.5 rounded-md bg-white/10 hover:bg-white/20 text-white text-xs font-medium inline-flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0"
-                    >
-                      {cameraStatus === 'paused' ? (
-                        <>
-                          <Play className="w-3.5 h-3.5" />
-                          <span>Resume</span>
-                        </>
-                      ) : (
-                        <>
-                          <Pause className="w-3.5 h-3.5" />
-                          <span>Pause</span>
-                        </>
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        stopCamera();
-                        setCameraStatus('idle');
-                      }}
-                      className="min-h-[34px] px-3 py-1.5 rounded-md bg-white/10 hover:bg-red-600/80 text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0"
-                    >
-                      Stop
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          stopCamera();
+                          setCameraStatus('idle');
+                        }}
+                        className="min-h-[36px] px-3 py-1 rounded-lg bg-white/10 hover:bg-red-600/80 text-white text-xs font-medium transition-colors whitespace-nowrap shrink-0"
+                      >
+                        Stop
+                      </button>
+                    </div>
                   </div>
-                </div>
+                </motion.div>
               )}
             </motion.div>
           ) : (
             /* Image Upload & Paste Dropzone */
             <motion.div
               key="image-panel"
-              initial={{ opacity: 0, y: 6 }}
+              initial={{ opacity: 0, y: 8 }}
               animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: -6 }}
-              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-              className={`relative w-full min-h-[340px] sm:min-h-[400px] rounded-lg border-2 border-dashed transition-colors flex flex-col items-center justify-center p-5 ${
+              exit={{ opacity: 0, y: -8 }}
+              transition={{ duration: 0.22, ease: [0.16, 1, 0.3, 1] }}
+              className={`relative w-full min-h-[320px] sm:min-h-[420px] rounded-xl border-2 border-dashed transition-colors flex flex-col items-center justify-center p-4 sm:p-5 ${
                 isDragging
-                  ? 'border-blue-600 bg-blue-50/70 dark:bg-blue-950/30'
+                  ? 'border-[#FDB623] bg-amber-50/70 dark:bg-amber-950/20'
                   : uploadedImage?.previewUrl
-                  ? 'border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900/70 border-solid'
-                  : 'border-slate-300 dark:border-slate-700 bg-slate-50/60 dark:bg-slate-900/50 hover:border-slate-400 dark:hover:border-slate-600'
+                  ? 'border-stone-200 dark:border-zinc-800 bg-stone-50 dark:bg-[#141518] border-solid'
+                  : 'border-stone-300 dark:border-zinc-700 bg-stone-50/70 dark:bg-[#141518] hover:border-stone-400 dark:hover:border-zinc-600'
               }`}
             >
               {uploadedImage?.previewUrl ? (
                 <div className="w-full flex flex-col items-center gap-4">
                   <motion.div
-                    initial={{ opacity: 0, scale: 0.97 }}
+                    initial={{ opacity: 0, scale: 0.95 }}
                     animate={{ opacity: 1, scale: 1 }}
-                    transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-                    className="relative inline-flex items-center justify-center bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-800 rounded-lg p-2 max-w-full shadow-xs"
+                    transition={{ type: 'spring', stiffness: 380, damping: 28 }}
+                    className="relative inline-flex items-center justify-center bg-white dark:bg-[#1E1F24] border border-stone-200 dark:border-zinc-700 rounded-xl p-2.5 max-w-full shadow-sm"
                   >
                     <div className="relative inline-block">
                       <img
                         src={uploadedImage.previewUrl}
                         alt="Uploaded QR code capture"
                         referrerPolicy="no-referrer"
-                        className="max-h-[300px] w-auto h-auto block rounded-sm"
+                        className="max-h-[240px] sm:max-h-[300px] w-auto h-auto block rounded-md"
                       />
+                      {isDecodingImage && (
+                        <div className="absolute inset-0 bg-[#141518]/60 backdrop-blur-[1px] rounded-md flex items-center justify-center">
+                          <RefreshCw className="w-6 h-6 text-[#FDB623] animate-spin" />
+                        </div>
+                      )}
                       {uploadedImage.location && uploadedImage.naturalWidth > 0 && (
                         <svg
                           className="absolute inset-0 w-full h-full pointer-events-none"
@@ -844,16 +1052,16 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
                           <motion.polygon
                             initial={{ opacity: 0 }}
                             animate={{ opacity: 1 }}
-                            transition={{ duration: 0.22 }}
+                            transition={{ duration: 0.25 }}
                             points={[
                               `${uploadedImage.location.topLeftCorner.x},${uploadedImage.location.topLeftCorner.y}`,
                               `${uploadedImage.location.topRightCorner.x},${uploadedImage.location.topRightCorner.y}`,
                               `${uploadedImage.location.bottomRightCorner.x},${uploadedImage.location.bottomRightCorner.y}`,
                               `${uploadedImage.location.bottomLeftCorner.x},${uploadedImage.location.bottomLeftCorner.y}`,
                             ].join(' ')}
-                            fill="rgba(59, 130, 246, 0.16)"
-                            stroke="#2563EB"
-                            strokeWidth={Math.max(3, Math.round(uploadedImage.naturalWidth / 160))}
+                            fill="rgba(253, 182, 35, 0.2)"
+                            stroke="#FDB623"
+                            strokeWidth={Math.max(4, Math.round(uploadedImage.naturalWidth / 140))}
                             strokeLinejoin="round"
                           />
                         </svg>
@@ -871,21 +1079,21 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
                     </p>
                   )}
 
-                  <div className="flex flex-wrap items-center justify-center gap-2.5">
+                  <div className="flex flex-wrap items-center justify-center gap-2.5 w-full sm:w-auto">
                     <motion.button
-                      whileTap={{ scale: 0.97 }}
+                      whileTap={{ scale: 0.96 }}
                       type="button"
                       onClick={onTriggerFilePicker}
-                      className="min-h-[40px] px-4 py-2 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-medium transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+                      className="min-h-[44px] sm:min-h-[40px] flex-1 sm:flex-initial justify-center px-4 py-2 bg-white dark:bg-[#272930] hover:bg-stone-100 dark:hover:bg-[#31343D] text-stone-800 dark:text-zinc-100 border border-stone-200 dark:border-zinc-700 rounded-xl text-sm font-medium transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
                     >
                       <Upload className="w-4 h-4" />
                       <span>Replace Image</span>
                     </motion.button>
                     <motion.button
-                      whileTap={{ scale: 0.97 }}
+                      whileTap={{ scale: 0.96 }}
                       type="button"
                       onClick={() => onUploadedImageChange(null)}
-                      className="min-h-[40px] px-4 py-2 bg-white dark:bg-slate-800 hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-medium transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+                      className="min-h-[44px] sm:min-h-[40px] flex-1 sm:flex-initial justify-center px-4 py-2 bg-white dark:bg-[#272930] hover:bg-stone-100 dark:hover:bg-[#31343D] text-stone-600 dark:text-zinc-300 border border-stone-200 dark:border-zinc-700 rounded-xl text-sm font-medium transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
                     >
                       <X className="w-4 h-4" />
                       <span>Clear</span>
@@ -893,39 +1101,43 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
                   </div>
                 </div>
               ) : (
-                <div className="text-center max-w-md py-6">
-                  <div className="w-12 h-12 rounded-xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 flex items-center justify-center mx-auto mb-4 shadow-xs">
+                <div className="text-center max-w-md py-4 sm:py-6">
+                  <motion.div
+                    whileHover={{ scale: 1.05 }}
+                    className="w-14 h-14 rounded-2xl bg-white dark:bg-[#25272D] border border-stone-200 dark:border-zinc-700 text-amber-600 dark:text-[#FDB623] flex items-center justify-center mx-auto mb-4 shadow-xs"
+                  >
                     {isDecodingImage ? (
-                      <RefreshCw className="w-5 h-5 animate-spin text-blue-700 dark:text-blue-400" />
+                      <RefreshCw className="w-6 h-6 animate-spin" />
                     ) : (
-                      <ImagePlus className="w-5 h-5" />
+                      <ImagePlus className="w-6 h-6" />
                     )}
-                  </div>
-                  <h2 className="text-base font-semibold text-slate-900 dark:text-white mb-1.5">
+                  </motion.div>
+                  <h2 className="text-base font-semibold text-stone-900 dark:text-white mb-1.5">
                     Drop a QR Image or Paste from Clipboard
                   </h2>
-                  <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed mb-5">
+                  <p className="text-sm text-stone-600 dark:text-zinc-400 leading-relaxed mb-5">
                     Supports PNG, JPG, WebP, and screenshots. Press{' '}
-                    <kbd className="px-1.5 py-0.5 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded">
+                    <kbd className="px-1.5 py-0.5 text-xs font-mono bg-white dark:bg-[#25272D] border border-stone-200 dark:border-zinc-700 rounded">
                       Ctrl
                     </kbd>{' '}
                     +{' '}
-                    <kbd className="px-1.5 py-0.5 text-xs font-mono bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded">
+                    <kbd className="px-1.5 py-0.5 text-xs font-mono bg-white dark:bg-[#25272D] border border-stone-200 dark:border-zinc-700 rounded">
                       V
                     </kbd>{' '}
                     anywhere on this page.
                   </p>
                   <div className="flex flex-wrap items-center justify-center gap-3">
                     <motion.button
-                      whileTap={{ scale: 0.97 }}
+                      whileHover={{ scale: 1.02 }}
+                      whileTap={{ scale: 0.96 }}
                       type="button"
                       onClick={onTriggerFilePicker}
-                      className="min-h-[44px] px-5 py-2.5 bg-blue-700 hover:bg-blue-800 text-white text-sm font-medium rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+                      className="min-h-[44px] px-5 py-2.5 bg-[#FDB623] hover:bg-[#F59E0B] text-zinc-950 text-sm font-semibold rounded-xl transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 shadow-xs"
                     >
                       <Upload className="w-4 h-4" />
                       <span>Choose Image</span>
                     </motion.button>
-                    <span className="inline-flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400">
+                    <span className="inline-flex items-center gap-1.5 text-xs text-stone-500 dark:text-zinc-400">
                       <ClipboardPaste className="w-3.5 h-3.5" />
                       <span>Or paste screenshot</span>
                     </span>
@@ -941,19 +1153,31 @@ export const ViewfinderDeck: React.FC<ViewfinderDeckProps> = ({
           )}
         </AnimatePresence>
 
-        {/* Quick Test Sample Strip */}
-        <div className="pt-2 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 dark:border-slate-800">
-          <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
-            Test with generated QR samples:
-          </span>
-          <div className="flex flex-wrap items-center gap-2">
+        {/* Quick Test Sample Strip + Mobile Result Jump */}
+        <div className="pt-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 border-t border-stone-100 dark:border-zinc-800">
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-medium text-stone-500 dark:text-zinc-400">
+              Test with generated QR samples:
+            </span>
+            {hasActiveResult && onJumpToResult && (
+              <button
+                type="button"
+                onClick={onJumpToResult}
+                className="lg:hidden min-h-[36px] px-2.5 py-1 text-xs font-semibold text-amber-600 dark:text-[#FDB623] hover:underline whitespace-nowrap shrink-0"
+              >
+                Jump to result ↓
+              </button>
+            )}
+          </div>
+          <div className="grid grid-cols-3 sm:flex sm:flex-wrap items-center gap-2">
             {SAMPLE_PAYLOADS.map((sample) => (
               <motion.button
                 key={sample.label}
+                whileHover={{ y: -1 }}
                 whileTap={{ scale: 0.96 }}
                 type="button"
                 onClick={() => void handleSampleClick(sample.raw)}
-                className="min-h-[34px] px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200/80 dark:hover:bg-slate-700 rounded-md transition-colors whitespace-nowrap shrink-0"
+                className="min-h-[44px] sm:min-h-[34px] px-2.5 sm:px-3 py-1.5 text-xs font-medium text-stone-700 dark:text-zinc-200 bg-stone-100 dark:bg-[#272930] hover:bg-stone-200/80 dark:hover:bg-[#31343D] rounded-lg transition-colors whitespace-nowrap shrink-0 text-center"
               >
                 {sample.label}
               </motion.button>

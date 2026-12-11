@@ -12,6 +12,14 @@ import {
 
 const SAFE_URL_PROTOCOLS = new Set(['http:', 'https:']);
 
+function safeDecodeURIComponent(value: string): string {
+  try {
+    return decodeURIComponent(value);
+  } catch {
+    return value;
+  }
+}
+
 function unescapeWifiValue(value: string): string {
   return value.replace(/\\([\\;,":])/g, '$1');
 }
@@ -68,6 +76,13 @@ function unfoldLines(raw: string): string[] {
     .split('\n');
 }
 
+function unescapeVCardValue(value: string): string {
+  return value
+    .replace(/\\n/gi, ', ')
+    .replace(/\\([,;:\\])/g, '$1')
+    .trim();
+}
+
 function parseVCard(raw: string): VCardPayload | null {
   if (!/BEGIN:VCARD/i.test(raw)) return null;
   const lines = unfoldLines(raw);
@@ -79,46 +94,54 @@ function parseVCard(raw: string): VCardPayload | null {
     const colonIdx = line.indexOf(':');
     if (colonIdx === -1) continue;
     const keyPart = line.slice(0, colonIdx).toUpperCase();
-    const val = line.slice(colonIdx + 1).trim();
-    if (!val) continue;
-    const baseKey = keyPart.split(';')[0];
+    const rawVal = line.slice(colonIdx + 1).trim();
+    if (!rawVal) continue;
+    const baseKey = keyPart.split(';')[0].replace(/^ITEM\d+\./, '');
 
     switch (baseKey) {
       case 'FN':
-        vcard.fullName = val;
+        vcard.fullName = unescapeVCardValue(rawVal);
         break;
       case 'N':
         if (!vcard.fullName) {
-          const parts = val.split(';').filter(Boolean);
+          const parts = rawVal
+            .split(';')
+            .slice(0, 2)
+            .map((p) => unescapeVCardValue(p))
+            .filter(Boolean);
           vcard.fullName = parts.reverse().join(' ').trim();
         }
         break;
       case 'ORG':
-        vcard.organization = val.replace(/;/g, ' · ');
+        vcard.organization = rawVal
+          .split(';')
+          .map((p) => unescapeVCardValue(p))
+          .filter(Boolean)
+          .join(' · ');
         break;
       case 'TITLE':
-        vcard.title = val;
+        vcard.title = unescapeVCardValue(rawVal);
         break;
       case 'TEL':
-        if (!vcard.phone) vcard.phone = val;
+        if (!vcard.phone) vcard.phone = unescapeVCardValue(rawVal);
         break;
       case 'EMAIL':
-        if (!vcard.email) vcard.email = val;
+        if (!vcard.email) vcard.email = unescapeVCardValue(rawVal);
         break;
       case 'URL':
-        if (!vcard.url) vcard.url = val;
+        if (!vcard.url) vcard.url = rawVal;
         break;
       case 'ADR':
         if (!vcard.address) {
-          vcard.address = val
+          vcard.address = rawVal
             .split(';')
-            .map((s) => s.trim())
+            .map((s) => unescapeVCardValue(s))
             .filter(Boolean)
             .join(', ');
         }
         break;
       case 'NOTE':
-        vcard.note = val;
+        vcard.note = unescapeVCardValue(rawVal);
         break;
     }
   }
@@ -163,10 +186,13 @@ function formatIcsDate(val: string): string {
 function parseEmail(raw: string): EmailPayload | null {
   if (/^mailto:/i.test(raw)) {
     const withoutScheme = raw.slice(7);
-    const [toPart, queryPart] = withoutScheme.split('?');
-    const params = new URLSearchParams(queryPart || '');
+    const qIdx = withoutScheme.indexOf('?');
+    const toPart = qIdx === -1 ? withoutScheme : withoutScheme.slice(0, qIdx);
+    const queryPart = qIdx === -1 ? '' : withoutScheme.slice(qIdx + 1);
+    const params = new URLSearchParams(queryPart);
+    const to = safeDecodeURIComponent(toPart || '') || params.get('to') || '';
     return {
-      to: decodeURIComponent(toPart || ''),
+      to: to.trim(),
       subject: params.get('subject') || undefined,
       body: params.get('body') || undefined,
     };
@@ -187,14 +213,24 @@ function parseEmail(raw: string): EmailPayload | null {
 }
 
 function parseSms(raw: string): SmsPayload | null {
-  const match = raw.match(/^(?:SMSTO|sms):([^?:]+)(?:[:?](.*))?$/i);
+  const match = raw.match(/^(?:SMSTO|sms):([^?:]+)(?:([:?])(.*))?$/i);
   if (!match) return null;
-  const number = match[1].trim();
-  let message = match[2] || undefined;
-  if (message && /^body=/i.test(message)) {
-    message = decodeURIComponent(message.slice(5));
+  const number = safeDecodeURIComponent(match[1].trim());
+  const sep = match[2];
+  const rest = match[3] || '';
+  let message: string | undefined;
+
+  if (rest) {
+    if (sep === '?' || /^body=/i.test(rest)) {
+      const params = new URLSearchParams(rest);
+      const bodyParam = params.get('body') ?? params.get('BODY');
+      message = bodyParam !== null ? bodyParam : safeDecodeURIComponent(rest);
+    } else {
+      message = safeDecodeURIComponent(rest);
+    }
   }
-  return { number, message };
+
+  return { number, message: message || undefined };
 }
 
 function parseGeo(raw: string): GeoPayload | null {
@@ -213,7 +249,7 @@ function parseOtp(raw: string): OtpPayload | null {
   try {
     const url = new URL(raw);
     const type = url.hostname.toLowerCase() === 'hotp' ? 'hotp' : 'totp';
-    const rawLabel = decodeURIComponent(url.pathname.replace(/^\//, ''));
+    const rawLabel = safeDecodeURIComponent(url.pathname.replace(/^\//, ''));
     const [issuerFromLabel, accountFromLabel] = rawLabel.includes(':')
       ? rawLabel.split(':', 2)
       : [undefined, rawLabel];
@@ -276,6 +312,10 @@ function parseUrl(raw: string): UrlPayload | null {
 export function sanitizeExternalUrl(rawUrl?: string): string | null {
   if (!rawUrl) return null;
   const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+  if (/^[a-zA-Z][a-zA-Z\d+.-]*:/.test(trimmed) && !/^https?:/i.test(trimmed)) {
+    return null;
+  }
   const candidate = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
   try {
     const url = new URL(candidate);
@@ -362,14 +402,16 @@ export function parseQrPayload(raw: string): ParsedPayload {
   }
 
   if (/^tel:/i.test(trimmed)) {
-    const number = trimmed.slice(4).trim();
-    return {
-      kind: 'phone',
-      typeLabel: 'Phone Number',
-      summary: number,
-      raw,
-      byteLength,
-    };
+    const number = safeDecodeURIComponent(trimmed.slice(4).trim());
+    if (number) {
+      return {
+        kind: 'phone',
+        typeLabel: 'Phone Number',
+        summary: number,
+        raw,
+        byteLength,
+      };
+    }
   }
 
   const geo = parseGeo(trimmed);
@@ -424,7 +466,7 @@ export function parseQrPayload(raw: string): ParsedPayload {
 }
 
 export function buildVcfDownload(vcard: VCardPayload, raw: string): string {
-  if (/BEGIN:VCARD/i.test(raw)) return raw;
+  if (/BEGIN:VCARD/i.test(raw)) return raw.replace(/\r?\n/g, '\r\n');
   const lines = [
     'BEGIN:VCARD',
     'VERSION:3.0',
@@ -441,6 +483,12 @@ export function buildVcfDownload(vcard: VCardPayload, raw: string): string {
 }
 
 export function buildIcsDownload(raw: string): string {
-  if (/BEGIN:VCALENDAR/i.test(raw)) return raw;
-  return ['BEGIN:VCALENDAR', 'VERSION:2.0', 'PRODID:-//Aperture QR//EN', raw.trim(), 'END:VCALENDAR'].join('\r\n');
+  if (/BEGIN:VCALENDAR/i.test(raw)) return raw.replace(/\r?\n/g, '\r\n');
+  return [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//Aperture QR//EN',
+    raw.trim().replace(/\r?\n/g, '\r\n'),
+    'END:VCALENDAR',
+  ].join('\r\n');
 }

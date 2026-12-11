@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AnimatePresence, MotionConfig, motion } from 'motion/react';
-import { Check, Moon, Sun, Upload, X } from 'lucide-react';
+import { Check, History, Moon, QrCode, ScanLine, Sun, Upload, X } from 'lucide-react';
 import { GeneratorView } from './components/GeneratorView';
 import { HistoryView } from './components/HistoryView';
 import { PayloadInspector } from './components/PayloadInspector';
@@ -16,16 +16,57 @@ const STORAGE_KEY = 'aperture_qr_history_v1';
 const SOUND_STORAGE_KEY = 'aperture_qr_sound_v1';
 const THEME_STORAGE_KEY = 'aperture_qr_theme_v1';
 
+const MAX_HISTORY_ITEMS = 100;
+const VALID_SOURCES = new Set<ScanSource>(['camera', 'image', 'paste', 'sample']);
+
 function loadHistory(): ScanRecord[] {
   try {
     const raw = localStorage.getItem(STORAGE_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
-    return parsed;
+    const valid: ScanRecord[] = [];
+    for (const item of parsed) {
+      if (
+        item &&
+        typeof item === 'object' &&
+        typeof item.id === 'string' &&
+        typeof item.raw === 'string' &&
+        typeof item.timestamp === 'number' &&
+        Number.isFinite(item.timestamp)
+      ) {
+        const source: ScanSource = VALID_SOURCES.has(item.source) ? item.source : 'image';
+        const safeParsed =
+          item.parsed &&
+          typeof item.parsed === 'object' &&
+          typeof item.parsed.kind === 'string' &&
+          typeof item.parsed.summary === 'string' &&
+          typeof item.parsed.typeLabel === 'string'
+            ? item.parsed
+            : parseQrPayload(item.raw);
+        valid.push({
+          id: item.id,
+          raw: item.raw,
+          parsed: safeParsed,
+          source,
+          timestamp: item.timestamp,
+          pinned: Boolean(item.pinned),
+        });
+      }
+    }
+    return valid;
   } catch {
     return [];
   }
+}
+
+function trimHistoryPreservingPinned(records: ScanRecord[]): ScanRecord[] {
+  if (records.length <= MAX_HISTORY_ITEMS) return records;
+  const pinned = records.filter((r) => r.pinned);
+  const unpinnedLimit = Math.max(0, MAX_HISTORY_ITEMS - pinned.length);
+  const unpinned = records.filter((r) => !r.pinned).slice(0, unpinnedLimit);
+  const keptIds = new Set([...pinned.map((r) => r.id), ...unpinned.map((r) => r.id)]);
+  return records.filter((r) => keptIds.has(r.id)).slice(0, MAX_HISTORY_ITEMS);
 }
 
 function loadSoundPreference(): boolean {
@@ -40,14 +81,11 @@ function loadSoundPreference(): boolean {
 function loadThemePreference(): ThemeMode {
   try {
     const saved = localStorage.getItem(THEME_STORAGE_KEY);
-    if (saved === 'dark' || saved === 'light') return saved;
-    if (typeof window !== 'undefined' && window.matchMedia?.('(prefers-color-scheme: dark)').matches) {
-      return 'dark';
-    }
+    if (saved === 'light' || saved === 'dark') return saved;
   } catch {
     // Ignore storage errors
   }
-  return 'light';
+  return 'dark';
 }
 
 export default function App() {
@@ -56,17 +94,20 @@ export default function App() {
   const [theme, setTheme] = useState<ThemeMode>(() => loadThemePreference());
   const [soundEnabled, setSoundEnabled] = useState<boolean>(() => loadSoundPreference());
   const [history, setHistory] = useState<ScanRecord[]>(() => loadHistory());
-  const [activeRecordId, setActiveRecordId] = useState<string | null>(() => {
-    const initial = loadHistory();
-    return initial[0]?.id ?? null;
-  });
+  const [activeRecordId, setActiveRecordId] = useState<string | null>(null);
   const [uploadedImage, setUploadedImage] = useState<UploadedImageState | null>(null);
-  const [generatorSeed, setGeneratorSeed] = useState<string | undefined>(undefined);
+  const [generatorSeed, setGeneratorSeed] = useState<{ raw: string; nonce: number } | undefined>(undefined);
   const [toastMessage, setToastMessage] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const inspectorRef = useRef<HTMLDivElement | null>(null);
   const prevPreviewUrlRef = useRef<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
+  const uploadAttemptRef = useRef<number>(0);
+
+  const scrollToInspector = useCallback(() => {
+    inspectorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -141,7 +182,7 @@ export default function App() {
         timestamp: Date.now(),
         pinned: false,
       };
-      setHistory((prev) => [record, ...prev].slice(0, 100));
+      setHistory((prev) => trimHistoryPreservingPinned([record, ...prev]));
       setActiveRecordId(record.id);
       showToast(`Decoded ${parsed.typeLabel}`);
     },
@@ -150,10 +191,15 @@ export default function App() {
 
   const processBlobUpload = useCallback(
     async (blob: Blob, source: ScanSource) => {
+      const attemptId = ++uploadAttemptRef.current;
       setActiveTab('scanner');
       setInputMode('image');
       try {
         const { result, previewUrl, naturalWidth, naturalHeight } = await decodeImageFile(blob);
+        if (uploadAttemptRef.current !== attemptId) {
+          URL.revokeObjectURL(previewUrl);
+          return;
+        }
         if (result) {
           setUploadedImageSafely({
             previewUrl,
@@ -164,6 +210,11 @@ export default function App() {
             errorMessage: null,
           });
           recordDecodedPayload(result.data, source);
+          if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+            window.setTimeout(() => {
+              inspectorRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+            }, 120);
+          }
         } else {
           setUploadedImageSafely({
             previewUrl,
@@ -175,6 +226,9 @@ export default function App() {
           });
         }
       } catch (err) {
+        if (uploadAttemptRef.current !== attemptId) {
+          return;
+        }
         setUploadedImageSafely({
           previewUrl: '',
           naturalWidth: 0,
@@ -270,7 +324,7 @@ export default function App() {
 
   return (
     <MotionConfig reducedMotion="user">
-      <div className="min-h-screen flex flex-col bg-[#F6F7F8] dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100 transition-colors duration-200">
+      <div className="min-h-screen flex flex-col bg-[#F5F5F4] dark:bg-[#141518] text-stone-900 dark:text-zinc-100 transition-colors duration-200">
         <input
           ref={fileInputRef}
           type="file"
@@ -280,20 +334,20 @@ export default function App() {
         />
 
         {/* Three-Zone Top Bar */}
-        <header className="bg-white/95 dark:bg-[#111827]/95 backdrop-blur-md border-b border-slate-200 dark:border-slate-800 sticky top-0 z-30 transition-colors">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
+        <header className="bg-white/95 dark:bg-[#1E1F24]/95 backdrop-blur-md border-b border-stone-200 dark:border-zinc-800 md:sticky md:top-0 z-30 transition-colors">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-14 md:h-16 flex items-center justify-between gap-4 md:gap-8">
             <a
               href="#top"
               onClick={(e) => {
                 e.preventDefault();
                 setActiveTab('scanner');
               }}
-              className="text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
+              className="text-lg font-bold tracking-tight text-stone-900 dark:text-white whitespace-nowrap shrink-0"
             >
               Aperture QR
             </a>
 
-            <nav aria-label="Primary navigation" className="flex items-center gap-6 text-sm font-medium">
+            <nav aria-label="Primary navigation" className="hidden md:flex items-center gap-6 text-sm font-medium">
               {(
                 [
                   ['scanner', 'Scanner'],
@@ -307,16 +361,16 @@ export default function App() {
                   onClick={() => setActiveTab(tabId)}
                   className={`relative py-2 transition-colors whitespace-nowrap shrink-0 ${
                     activeTab === tabId
-                      ? 'text-slate-900 dark:text-white'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                      ? 'text-stone-900 dark:text-white font-semibold'
+                      : 'text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-zinc-200'
                   }`}
                 >
                   <span>{label}</span>
                   {activeTab === tabId && (
                     <motion.span
                       layoutId="top-nav-underline"
-                      transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-                      className="absolute left-0 right-0 -bottom-[1px] h-0.5 bg-blue-700 dark:bg-blue-400"
+                      transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+                      className="absolute left-0 right-0 -bottom-[1px] h-0.5 bg-[#FDB623]"
                     />
                   )}
                 </button>
@@ -325,10 +379,10 @@ export default function App() {
 
             <div className="flex items-center shrink-0">
               <motion.button
-                whileTap={{ scale: 0.97 }}
+                whileTap={{ scale: 0.96 }}
                 type="button"
                 onClick={triggerFilePicker}
-                className="min-h-[40px] px-4 py-2 bg-slate-900 dark:bg-blue-600 hover:bg-slate-800 dark:hover:bg-blue-700 text-white text-sm font-medium rounded-lg transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0"
+                className="min-h-[40px] px-3.5 sm:px-4 py-2 bg-[#FDB623] hover:bg-[#F59E0B] text-zinc-950 text-sm font-semibold rounded-xl transition-colors inline-flex items-center gap-2 whitespace-nowrap shrink-0 shadow-xs"
               >
                 <Upload className="w-4 h-4" />
                 <span className="hidden sm:inline">Upload Image</span>
@@ -339,18 +393,18 @@ export default function App() {
         </header>
 
         {/* Main Content */}
-        <main id="top" className="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 sm:py-8 space-y-6">
+        <main id="top" className="flex-1 max-w-7xl w-full mx-auto px-3.5 sm:px-6 lg:px-8 pt-5 pb-24 md:py-8 space-y-5 sm:space-y-6">
           {/* Workspace Toolbar with Dark/Light Theme Switch */}
           <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
             <div>
-              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-slate-900 dark:text-white text-balance">
+              <h1 className="text-2xl sm:text-3xl font-bold tracking-tight text-stone-900 dark:text-white text-balance">
                 {activeTab === 'scanner'
                   ? 'QR Code Scanner & Payload Inspector'
                   : activeTab === 'history'
                   ? 'Scan Log & Saved Payloads'
                   : 'QR Studio & Round-Trip Verifier'}
               </h1>
-              <p className="text-sm text-slate-600 dark:text-slate-400 mt-1">
+              <p className="text-sm text-stone-600 dark:text-zinc-400 mt-1">
                 {activeTab === 'scanner'
                   ? 'Decode QR codes locally via live camera, image drop, or clipboard screenshot.'
                   : activeTab === 'history'
@@ -364,7 +418,7 @@ export default function App() {
                 <button
                   type="button"
                   onClick={() => setActiveTab('history')}
-                  className="text-sm font-medium text-blue-700 dark:text-blue-400 hover:text-blue-800 dark:hover:text-blue-300 whitespace-nowrap shrink-0"
+                  className="text-sm font-medium text-amber-700 dark:text-[#FDB623] hover:underline whitespace-nowrap shrink-0"
                 >
                   View all <span className="font-mono tabular-nums">{history.length}</span> scans
                 </button>
@@ -373,23 +427,23 @@ export default function App() {
               <div
                 role="group"
                 aria-label="Color theme"
-                className="inline-flex items-center p-1 bg-slate-200/75 dark:bg-slate-800 rounded-lg border border-slate-200/80 dark:border-slate-700"
+                className="inline-flex items-center p-1 bg-stone-200/75 dark:bg-[#1E1F24] rounded-xl border border-stone-200 dark:border-zinc-800"
               >
                 <button
                   type="button"
                   onClick={() => setTheme('light')}
                   aria-label="Light mode"
-                  className={`relative min-h-[32px] px-2.5 py-1 text-xs font-medium rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                  className={`relative min-h-[34px] px-2.5 py-1 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                     theme === 'light'
-                      ? 'text-slate-900'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      ? 'text-zinc-950 font-semibold'
+                      : 'text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-white'
                   }`}
                 >
                   {theme === 'light' && (
                     <motion.span
                       layoutId="theme-toggle-pill"
-                      transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
-                      className="absolute inset-0 bg-white rounded-md shadow-xs"
+                      transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+                      className="absolute inset-0 bg-[#FDB623] rounded-lg shadow-xs"
                     />
                   )}
                   <Sun className="w-3.5 h-3.5 relative z-10" />
@@ -399,17 +453,17 @@ export default function App() {
                   type="button"
                   onClick={() => setTheme('dark')}
                   aria-label="Dark mode"
-                  className={`relative min-h-[32px] px-2.5 py-1 text-xs font-medium rounded-md transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
+                  className={`relative min-h-[34px] px-2.5 py-1 text-xs font-medium rounded-lg transition-colors inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 ${
                     theme === 'dark'
-                      ? 'text-white'
-                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                      ? 'text-zinc-950 font-semibold'
+                      : 'text-stone-600 dark:text-zinc-400 hover:text-stone-900 dark:hover:text-white'
                   }`}
                 >
                   {theme === 'dark' && (
                     <motion.span
                       layoutId="theme-toggle-pill"
-                      transition={{ duration: 0.16, ease: [0.16, 1, 0.3, 1] }}
-                      className="absolute inset-0 bg-slate-700 rounded-md shadow-xs"
+                      transition={{ type: 'spring', stiffness: 450, damping: 32 }}
+                      className="absolute inset-0 bg-[#FDB623] rounded-lg shadow-xs"
                     />
                   )}
                   <Moon className="w-3.5 h-3.5 relative z-10" />
@@ -423,10 +477,10 @@ export default function App() {
             {activeTab === 'scanner' && (
               <motion.div
                 key="tab-scanner"
-                initial={{ opacity: 0, y: 8 }}
+                initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                exit={{ opacity: 0, y: -8 }}
+                transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
                 className="space-y-6"
               >
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-stretch">
@@ -440,15 +494,17 @@ export default function App() {
                       uploadedImage={uploadedImage}
                       onUploadedImageChange={setUploadedImageSafely}
                       onTriggerFilePicker={triggerFilePicker}
+                      hasActiveResult={Boolean(activeRecord)}
+                      onJumpToResult={scrollToInspector}
                     />
                   </div>
 
-                  <div className="lg:col-span-5 flex flex-col">
+                  <div ref={inspectorRef} className="lg:col-span-5 flex flex-col scroll-mt-4">
                     <PayloadInspector
                       record={activeRecord}
                       onCopiedNotice={showToast}
                       onOpenInGenerator={(raw) => {
-                        setGeneratorSeed(raw);
+                        setGeneratorSeed({ raw, nonce: Date.now() });
                         setActiveTab('generator');
                       }}
                     />
@@ -457,18 +513,18 @@ export default function App() {
 
                 {/* Compact Recent Scans Strip */}
                 {recentScans.length > 0 && (
-                  <section className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden transition-colors">
-                    <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between gap-4">
-                      <h2 className="text-sm font-semibold text-slate-900 dark:text-white">Recent Scans</h2>
+                  <section className="bg-white dark:bg-[#1E1F24] border border-stone-200 dark:border-zinc-800 rounded-2xl overflow-hidden transition-colors shadow-xs">
+                    <div className="px-5 py-3.5 border-b border-stone-200 dark:border-zinc-800 flex items-center justify-between gap-4">
+                      <h2 className="text-sm font-semibold text-stone-900 dark:text-white">Recent Scans</h2>
                       <button
                         type="button"
                         onClick={() => setActiveTab('history')}
-                        className="text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+                        className="text-xs font-medium text-amber-700 dark:text-[#FDB623] hover:underline whitespace-nowrap shrink-0"
                       >
                         Open full history
                       </button>
                     </div>
-                    <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                    <div className="divide-y divide-stone-100 dark:divide-zinc-800/80">
                       {recentScans.map((item) => {
                         const isActive = activeRecord?.id === item.id;
                         return (
@@ -478,23 +534,26 @@ export default function App() {
                             onClick={() => setActiveRecordId(item.id)}
                             className={`w-full px-5 py-3 text-left flex items-center justify-between gap-4 transition-colors ${
                               isActive
-                                ? 'bg-blue-50/50 dark:bg-blue-950/30'
-                                : 'hover:bg-slate-50 dark:hover:bg-slate-800/50'
+                                ? 'bg-amber-50/70 dark:bg-[#FDB623]/10'
+                                : 'hover:bg-stone-50 dark:hover:bg-[#25272D]'
                             }`}
                           >
-                            <div className="min-w-0 flex-1">
-                              <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400">
-                                <span className="font-medium text-slate-700 dark:text-slate-300">
-                                  {item.parsed.typeLabel}
-                                </span>
-                                <span aria-hidden="true">·</span>
-                                <span className="capitalize">{item.source}</span>
+                            <div className="min-w-0 flex-1 flex items-center gap-3">
+                              <QrCode className="w-4 h-4 text-amber-600 dark:text-[#FDB623] shrink-0" />
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2 text-xs text-stone-500 dark:text-zinc-400">
+                                  <span className="font-medium text-stone-700 dark:text-zinc-300">
+                                    {item.parsed.typeLabel}
+                                  </span>
+                                  <span aria-hidden="true">·</span>
+                                  <span className="capitalize">{item.source}</span>
+                                </div>
+                                <p className="text-sm font-medium text-stone-900 dark:text-zinc-100 truncate mt-0.5">
+                                  {item.parsed.summary}
+                                </p>
                               </div>
-                              <p className="text-sm font-medium text-slate-900 dark:text-slate-100 truncate mt-0.5">
-                                {item.parsed.summary}
-                              </p>
                             </div>
-                            <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400 whitespace-nowrap shrink-0">
+                            <span className="text-xs font-mono tabular-nums text-stone-500 dark:text-zinc-400 whitespace-nowrap shrink-0">
                               {new Date(item.timestamp).toLocaleTimeString([], {
                                 hour: '2-digit',
                                 minute: '2-digit',
@@ -512,10 +571,10 @@ export default function App() {
             {activeTab === 'history' && (
               <motion.div
                 key="tab-history"
-                initial={{ opacity: 0, y: 8 }}
+                initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                exit={{ opacity: 0, y: -8 }}
+                transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
               >
                 <HistoryView
                   records={history}
@@ -525,6 +584,7 @@ export default function App() {
                   onDeleteRecord={deleteRecord}
                   onClearAll={clearAllHistory}
                   onSwitchToScanner={() => setActiveTab('scanner')}
+                  onCopiedNotice={showToast}
                 />
               </motion.div>
             )}
@@ -532,26 +592,77 @@ export default function App() {
             {activeTab === 'generator' && (
               <motion.div
                 key="tab-generator"
-                initial={{ opacity: 0, y: 8 }}
+                initial={{ opacity: 0, y: 10 }}
                 animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, y: -6 }}
-                transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
+                exit={{ opacity: 0, y: -8 }}
+                transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
               >
                 <GeneratorView
-                  initialPayload={generatorSeed}
+                  initialSeed={generatorSeed}
                   onTestInScanner={(blob) => void processBlobUpload(blob, 'sample')}
+                  onNotice={showToast}
                 />
               </motion.div>
             )}
           </AnimatePresence>
         </main>
 
-        <footer className="border-t border-slate-200 dark:border-slate-800 bg-white dark:bg-[#111827] mt-auto transition-colors">
-          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+        <footer className="hidden md:block border-t border-stone-200 dark:border-zinc-800 bg-white dark:bg-[#1E1F24] mt-auto transition-colors">
+          <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-stone-500 dark:text-zinc-400">
             <span>Aperture QR · On-device optical decoding</span>
             <span>Shortcuts: Ctrl+V paste image · Alt+D toggle theme · Alt+1/2/3 switch view</span>
           </div>
         </footer>
+
+        {/* Mobile Floating Dock with Elevated Circular Amber Scan Button (Matches Screens 2 & 3) */}
+        <nav
+          aria-label="Mobile navigation"
+          className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 dark:bg-[#1E1F24]/95 backdrop-blur-md border-t border-stone-200 dark:border-zinc-800 pb-[env(safe-area-inset-bottom)]"
+        >
+          <div className="grid grid-cols-3 h-14 items-center">
+            <button
+              type="button"
+              onClick={() => setActiveTab('generator')}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                activeTab === 'generator'
+                  ? 'text-amber-700 dark:text-[#FDB623]'
+                  : 'text-stone-500 dark:text-zinc-400'
+              }`}
+            >
+              <QrCode className="w-5 h-5" />
+              <span>Generate</span>
+            </button>
+
+            <div className="flex items-center justify-center">
+              <motion.button
+                whileTap={{ scale: 0.92 }}
+                type="button"
+                onClick={() => setActiveTab('scanner')}
+                aria-label="Open Scanner"
+                className={`-mt-6 w-14 h-14 rounded-full flex items-center justify-center transition-all border-4 border-[#F5F5F4] dark:border-[#141518] ${
+                  activeTab === 'scanner'
+                    ? 'bg-[#FDB623] text-zinc-950 shadow-[0_6px_24px_rgba(253,182,35,0.45)]'
+                    : 'bg-stone-800 dark:bg-[#2B2D35] text-white hover:bg-[#FDB623] hover:text-zinc-950 shadow-md'
+                }`}
+              >
+                <ScanLine className="w-6 h-6" />
+              </motion.button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() => setActiveTab('history')}
+              className={`min-h-[44px] flex flex-col items-center justify-center gap-0.5 text-[11px] font-medium transition-colors ${
+                activeTab === 'history'
+                  ? 'text-amber-700 dark:text-[#FDB623]'
+                  : 'text-stone-500 dark:text-zinc-400'
+              }`}
+            >
+              <History className="w-5 h-5" />
+              <span>History</span>
+            </button>
+          </div>
+        </nav>
 
         {/* Live Animated Toast */}
         <AnimatePresence>
@@ -559,19 +670,21 @@ export default function App() {
             <motion.div
               role="status"
               aria-live="polite"
-              initial={{ opacity: 0, y: 16, scale: 0.96 }}
+              initial={{ opacity: 0, y: 16, scale: 0.95 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 12, scale: 0.96 }}
-              transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-              className="fixed bottom-5 right-5 z-50 bg-slate-900 dark:bg-slate-800 text-white border border-slate-700 rounded-xl px-4 py-2.5 shadow-lg flex items-center gap-2.5 text-sm font-medium"
+              exit={{ opacity: 0, y: 12, scale: 0.95 }}
+              transition={{ type: 'spring', stiffness: 420, damping: 28 }}
+              className="fixed bottom-20 md:bottom-5 left-4 right-4 md:left-auto md:right-5 z-50 bg-zinc-900 dark:bg-[#25272D] text-white border border-zinc-700 rounded-xl px-4 py-2.5 shadow-lg flex items-center justify-between md:justify-start gap-2.5 text-sm font-medium"
             >
-              <Check className="w-4 h-4 text-emerald-400 shrink-0" />
-              <span>{toastMessage}</span>
+              <div className="flex items-center gap-2.5 min-w-0">
+                <Check className="w-4 h-4 text-[#FDB623] shrink-0" />
+                <span className="truncate">{toastMessage}</span>
+              </div>
               <button
                 type="button"
                 aria-label="Dismiss notification"
                 onClick={() => setToastMessage(null)}
-                className="ml-1 text-slate-400 hover:text-white transition-colors"
+                className="ml-1 min-h-[32px] min-w-[32px] inline-flex items-center justify-center text-zinc-400 hover:text-white transition-colors shrink-0"
               >
                 <X className="w-3.5 h-3.5" />
               </button>

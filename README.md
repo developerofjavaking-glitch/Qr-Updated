@@ -1,44 +1,55 @@
 # Aperture QR — Optical QR Code Scanner, Payload Inspector & Studio
 
-> Fast, private, on-device QR code scanner and generator built with **React 19**, **TypeScript**, **Tailwind CSS v4**, **Motion**, and **jsQR**.
+> Fast, private, on-device QR code scanner, structured payload inspector, and QR generator studio built with **React 19**, **TypeScript**, **Tailwind CSS v4**, **Motion**, **qrcode**, and **jsQR**.
 
 <p align="center">
-  <img src="./docs/aperture-qr-animated.svg" alt="Aperture QR Animated Optical Scanner Demo" width="100%" />
+  <img src="./docs/aperture-qr-animated.svg" alt="Aperture QR Matte Charcoal & Amber Animated Optical Scanner Demo" width="100%" />
 </p>
 
-## Preview Gallery
+---
+
+## Animated Setup & Mobile Workflow Preview
+
+<p align="center">
+  <img src="./docs/aperture-qr-workflow-animated.svg" alt="Aperture QR Animated Setup Guide and Mobile Viewfinder Dock Preview" width="100%" />
+</p>
+
+## Preview Gallery & Visual Assets
 
 | Light Mode Studio | Dark Mode Instrument UI |
 | :---: | :---: |
 | ![Aperture QR Light Mode Preview](./src/assets/images/readme_hero_banner_1796962956509.jpg) | ![Aperture QR Dark Mode Preview](./src/assets/images/readme_dark_preview_1796962959402.jpg) |
 | [View Light Mode Asset](./src/assets/images/readme_hero_banner_1796962956509.jpg) | [View Dark Mode Asset](./src/assets/images/readme_dark_preview_1796962959402.jpg) |
 
-- **Animated Live Preview SVG:** [`docs/aperture-qr-animated.svg`](./docs/aperture-qr-animated.svg)
+- **Animated Optical Scanner SVG:** [`docs/aperture-qr-animated.svg`](./docs/aperture-qr-animated.svg)
+- **Animated Setup & Mobile Workflow SVG:** [`docs/aperture-qr-workflow-animated.svg`](./docs/aperture-qr-workflow-animated.svg)
 - **Hero Light Preview Image:** [`src/assets/images/readme_hero_banner_1796962956509.jpg`](./src/assets/images/readme_hero_banner_1796962956509.jpg)
 - **Dark Mode UI Preview Image:** [`src/assets/images/readme_dark_preview_1796962959402.jpg`](./src/assets/images/readme_dark_preview_1796962959402.jpg)
 
 ---
 
-## Features
+## Key Features
 
-### Optical Scanning & Capture
-- **Live Camera Viewfinder**: Real-time WebRTC (`getUserMedia`) QR decoding with corner reticle tracking, animated laser sweep, and duplicate-frame throttling.
-- **Extra Camera Controls**: Multi-camera selector, **Mirror / Flip** horizontal toggle for laptop webcams, **Hardware Zoom** slider (when supported by device), **Flashlight / Torch** toggle, and **Pause / Resume** frame lock.
-- **Drag-and-Drop & File Upload**: Decode PNG, JPG, WebP, or SVG captures with multi-pass resolution scaling and an exact SVG polygon overlay highlighting the localized QR corners.
-- **Global Clipboard Paste (`Ctrl+V` / `Cmd+V`)**: Paste any screenshot anywhere in the app to decode it immediately.
-- **Instant Sample Verification**: One-click generated test QR samples (URL, Wi-Fi, vCard) for testing without a physical QR code or webcam.
+### 1. Optical Scanning & Capture
+- **Live Camera Viewfinder**: Real-time WebRTC (`getUserMedia`) QR decoding with animated warm-amber (`#FDB623`) corner brackets, optical laser sweep, emerald lock-on ring, and duplicate-frame throttling.
+- **Floating Camera Instrument Bar & Zoom Dock**: Multi-camera selector (with automatic fallback if an unplugged camera fails constraints), **Mirror / Flip** toggle, **Hardware or Digital Zoom** slider (`1.0×`–`2.5×`), **Flashlight / Torch** toggle, and **Pause / Resume** frame lock.
+- **Drag-and-Drop & Multi-Pass Image Decoder**: Decode PNG, JPG, WebP, or SVG files with multi-pass resolution scaling (downscale, native, and crisp 2× pixel upscale for small codes) plus an aligned SVG polygon overlay highlighting localized QR corners.
+- **Global Clipboard Paste (`Ctrl+V` / `Cmd+V`)**: Paste any screenshot anywhere in the app to switch to the scanner and decode immediately.
+- **Instant Sample Verification**: One-click generated test QR samples (**Sample URL**, **Sample Wi-Fi**, **Sample Contact**) to test decoding without a webcam or external phone.
 
-### Smart Payload Inspector & Actions
-- **Website URLs**: Host & HTTPS transport inspection, unsafe scheme protection (`javascript:` / `data:` blocked), and one-click external launch.
-- **Wi-Fi Credentials (`WIFI:`)**: Extracts SSID, encryption protocol (`WPA`/`WEP`/`Open`), hidden flag, masked password reveal toggle, and 1-click copy.
-- **Contacts (`vCard`) & Calendar (`VEVENT`)**: Structured contact and event breakdown with `.vcf` and `.ics` file downloads.
-- **2FA / OTP (`otpauth://`), Email, SMS, Geo & JSON**: Pretty-prints JSON payloads and extracts TOTP/HOTP parameters, coordinates, and mail/SMS fields.
+### 2. Smart Payload Inspector & Safe Actions
+- **Website URLs**: Host & HTTPS transport inspection, automatic blocking of unsafe schemes (`javascript:`, `data:`, `vbscript:`, `file:`), and safe external launch.
+- **Wi-Fi Credentials (`WIFI:`)**: Parses SSID, security protocol (`WPA`/`WEP`/`Open`), and hidden network flag with masked password toggle (auto-masked again when switching scans) and one-click copy.
+- **Contacts (`vCard` / Apple `ITEMn.`) & Calendar (`VEVENT`)**: Unescapes structured fields and exports standards-compliant CRLF `.vcf` and `.ics` downloads.
+- **2FA / OTP (`otpauth://`), Email (`mailto:` / `MATMSG:`), SMS (`SMSTO:` / `sms:`), Geo & JSON**: Extracts TOTP/HOTP parameters, coordinates with optional map labels, pre-populated email subject/body & SMS body links, and pretty-printed JSON payloads.
+- **Resilient Clipboard Copy**: Uses the async Clipboard API with a hidden-textarea fallback for restricted iframe or non-HTTPS environments.
 
-### Design, Dark Mode & Animation
-- **Dual-Theme Light & Dark Mode**: Persistent Light/Dark theme switch (`localStorage` + `prefers-color-scheme` auto-detection) with Tailwind v4 `@custom-variant dark` and zero-flash pre-hydration syncing.
-- **Fluid Motion Animations**: Powered by `motion/react` (`MotionConfig reducedMotion="user"`) with animated laser sweep, smooth tab/filter sliding indicators, payload reveal transitions, and live toast notifications.
-- **Local Scan History & CSV Export**: Searchable, filterable, pinnable scan log stored locally in `localStorage` with CSV export.
-- **Built-in QR Studio**: Compose URL/Text, Wi-Fi, or vCard QR codes with configurable error correction (`L/M/Q/H`), color presets, PNG/SVG download, clipboard image copy, and round-trip `"Test in Scanner"` verification.
+### 3. Mobile-First Ergonomics, Dark Mode & Animation
+- **Matte Charcoal & Warm Amber Design**: Dark mode default (`#141518` / `#1E1F24` / `#FDB623`) with persistent Light/Dark switching (`localStorage` + zero-flash pre-hydration script in `index.html`).
+- **Thumb-Zone Mobile Dock**: Elevated circular amber **Scan** button flanked by **Generate** and **History**, 44px+ touch targets, 16px mobile inputs (preventing iOS zoom), `viewport-fit=cover` safe-area padding, and animated mobile history cards.
+- **Fluid Motion Choreography**: Powered by `motion/react` (`MotionConfig reducedMotion="user"`) with spring-physics tab/filter pills, live toast notifications, and GPU-friendly transforms.
+- **Local Scan History & CSV Export**: Search, filter (`All`, `Links`, `Wi-Fi`, `Contacts`, `Text & Data`), pin important scans (preserved across the 100-entry local cap), or export filtered results to CSV.
+- **QR Code Studio**: Compose URL/Text, Wi-Fi, or vCard QR codes with configurable error correction (`L`, `M`, `Q`, `H`), contrast ink presets, PNG/SVG downloads, clipboard image copy, and round-trip **Test in Scanner** verification.
 
 ---
 
@@ -46,7 +57,7 @@
 
 ### 1. Prerequisites
 - **Node.js** `v18+` (recommended `v20+` or `v22+`)
-- **npm** (or `bun` / `pnpm`)
+- **npm** (or `pnpm` / `bun`)
 - A modern browser (Chrome, Edge, Safari, or Firefox) with camera access over `localhost` or `HTTPS`
 
 ### 2. Installation & Local Development
@@ -61,22 +72,22 @@ npm run dev
 
 Open **`http://localhost:3000`** in your browser.
 
-### 3. Build & Verify for Production
+### 3. Type-Check & Production Build
 
 ```bash
-# Type-check with TypeScript
+# Type-check all TypeScript files
 npm run lint
 
-# Build optimized production bundle into dist/
+# Build the optimized production bundle into dist/
 npm run build
 
-# Preview the production build locally
+# Preview the production bundle locally
 npm run preview
 ```
 
-### 4. Camera Permissions & HTTPS Notes
-- Browsers allow `navigator.mediaDevices.getUserMedia()` on `http://localhost` and any `https://` origin.
-- If camera access is denied or unavailable (for example in a headless environment or desktop without a webcam), **Aperture QR** gracefully switches focus to **Image Upload**, **Drag & Drop**, **Clipboard Paste (`Ctrl+V`)**, and **Sample QR Verification**.
+### 4. Camera Permissions & Environment Notes
+- Browsers grant `navigator.mediaDevices.getUserMedia()` on `http://localhost` and `https://` origins.
+- If camera permissions are denied or no webcam is attached, **Aperture QR** lets you seamlessly switch to **Image Upload**, **Drag & Drop**, **Clipboard Paste (`Ctrl+V`)**, or **Sample QR Verification**.
 
 ---
 
@@ -97,22 +108,24 @@ npm run preview
 
 ```text
 ├── docs/
-│   └── aperture-qr-animated.svg       # Animated SVG workflow preview for README
+│   ├── aperture-qr-animated.svg          # Animated matte charcoal & amber scanner SVG
+│   └── aperture-qr-workflow-animated.svg # Animated setup guide & mobile dock SVG
 ├── src/
-│   ├── assets/images/                 # Generated preview screenshots
+│   ├── assets/images/                    # Preview images for Light & Dark modes
 │   ├── components/
-│   │   ├── ViewfinderDeck.tsx         # Live camera, zoom, mirror, torch & image dropzone
-│   │   ├── PayloadInspector.tsx       # Structured parser output & safe actions
-│   │   ├── HistoryView.tsx            # Searchable scan log, pin & CSV export
-│   │   └── GeneratorView.tsx          # QR Studio with PNG/SVG export & round-trip test
+│   │   ├── ViewfinderDeck.tsx            # Live camera, zoom, torch, mirror & image dropzone
+│   │   ├── PayloadInspector.tsx          # Structured parser details & safe action footer
+│   │   ├── HistoryView.tsx               # Searchable scan log, pin controls & CSV export
+│   │   └── GeneratorView.tsx             # QR Studio with PNG/SVG export & round-trip check
 │   ├── types/
-│   │   └── qr.ts                      # TypeScript types for decoded QR payloads & records
+│   │   └── qr.ts                         # TypeScript definitions for payloads & scan records
 │   ├── utils/
-│   │   ├── qrDecoder.ts               # Multi-pass jsQR image/canvas decoder & chime
-│   │   └── qrParser.ts                # URL, Wi-Fi, vCard, OTP, Event, Geo & JSON parser
-│   ├── App.tsx                        # App shell, Dark Mode, MotionConfig & shortcuts
-│   └── index.css                      # Tailwind v4 setup & @custom-variant dark
-├── index.html                         # Fonts, metadata & pre-hydration theme sync
+│   │   ├── clipboard.ts                  # Async Clipboard helper with execCommand fallback
+│   │   ├── qrDecoder.ts                  # Multi-pass jsQR decoder & Web Audio decode chime
+│   │   └── qrParser.ts                   # URL, Wi-Fi, vCard, OTP, Event, Geo & JSON parser
+│   ├── App.tsx                           # App shell, Dark Mode, MotionConfig & shortcuts
+│   └── index.css                         # Tailwind CSS v4 & @custom-variant dark setup
+├── index.html                            # Fonts, viewport-fit=cover & pre-hydration theme
 └── package.json
 ```
 
@@ -120,4 +133,4 @@ npm run preview
 
 ## Privacy
 
-All camera frames, uploaded images, clipboard screenshots, and generated QR codes are processed **100% locally in your browser**. Nothing is uploaded to external servers.
+All camera frames, uploaded images, clipboard screenshots, scan history, and generated QR matrices are processed and stored **100% locally in your browser**. Nothing is transmitted to external servers.
